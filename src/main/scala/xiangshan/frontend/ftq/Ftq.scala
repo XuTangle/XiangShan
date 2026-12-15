@@ -189,14 +189,20 @@ class Ftq(implicit p: Parameters) extends FtqModule
   // One enqueue carries up to MaxPredictionNum blocks and cannot be partially accepted, so that many entries must be
   // free before we accept one.
   private val ftqHasRoom = distanceBetween(bpuPtr(0), commitPtr(0)) <= (FtqSize - MaxPredictionNum).U
+  // A group that carries no second block does not need a second entry. Holding a whole group's worth back for every
+  // enqueue stalls Bpu on a queue that had room for what it was actually offering, and Bpu is the frontend's rate
+  // limiter, so that stall costs a prediction group outright.
+  private val ftqHasRoomForOne = distanceBetween(bpuPtr(0), commitPtr(0)) <= (FtqSize - 1).U
 
   // We limit the distance between BP and IF and stall counts of BP train so that branch update can be written back to
   // BPU
   private val bpNotRunTooFar = distanceBetween(bpuPtr(0), fetchPtr(0)) < PrefetchDepth.U &&
     bpTrainStallCnt < BpTrainStallLimit.U
 
-  io.fromBpu.prediction.ready := ftqHasRoom && bpNotRunTooFar
-  io.fromBpu.meta.ready       := true.B
+  // which level applies is decided by Bpu, whose group width does not depend on ready
+  io.fromBpu.prediction.ready :=
+    Mux(io.fromBpu.predictionIsGroup, ftqHasRoom, ftqHasRoomForOne) && bpNotRunTooFar
+  io.fromBpu.meta.ready := true.B
 
   private val prediction       = io.fromBpu.prediction
   private val predictionBlocks = prediction.bits.blocks
@@ -207,10 +213,14 @@ class Ftq(implicit p: Parameters) extends FtqModule
   io.toBpu.bpuPtr := bpuPtr(0)
   private val bpuEnqueue = prediction.fire && !redirect.valid
 
+  // The first entry an s3 override takes back. A correction that only concerns a later block of the group leaves the
+  // earlier ones standing, so the override starts past them and their fetch is never flushed.
+  private val s3OverrideBase = io.fromBpu.s3FtqPtr + io.fromBpu.s3OverrideKeptBlocks
+
   private val predictionPtr = MuxCase(
     bpuPtr(0),
     Seq(
-      prediction.bits.s3Override -> io.fromBpu.s3FtqPtr,
+      prediction.bits.s3Override -> s3OverrideBase,
       prediction.bits.s2Override -> io.fromBpu.s2FtqPtr
     )
   )
@@ -219,17 +229,23 @@ class Ftq(implicit p: Parameters) extends FtqModule
   predictionPtrVec := predictionPtr
 
   when(prediction.bits.s3Override) {
-    bpuPtr := io.fromBpu.s3FtqPtr + prediction.bits.numBlocks
+    bpuPtr := s3OverrideBase + prediction.bits.numBlocks
   }.elsewhen(prediction.bits.s2Override) {
     bpuPtr := io.fromBpu.s2FtqPtr + prediction.bits.numBlocks
   }.elsewhen(bpuEnqueue) {
     bpuPtr := bpuPtr + prediction.bits.numBlocks
   }
 
+  // Which entries hold a group's later block. Such a block is predicted from a pair held in one pTAGE entry rather
+  // than from a lookup of its own address, so the prediction meta recorded for the group describes the block it
+  // started from and not this one.
+  private val entryIsLaterBlock = RegInit(VecInit(Seq.fill(FtqSize)(false.B)))
+
   private val entryEnqueue = (prediction.fire || bpuS2Redirect || bpuS3Redirect) && !redirect.valid
   when(entryEnqueue) {
-    predictionBlocks.zip(predictionPtrVec.ptrs).foreach { case (block, ptr) =>
+    predictionBlocks.zip(predictionPtrVec.ptrs).zipWithIndex.foreach { case ((block, ptr), blockIdx) =>
       when(block.valid) {
+        entryIsLaterBlock(ptr.value)      := (blockIdx > 0).B
         metaQueueResolveValid(ptr.value)  := false.B
         entryQueue(ptr.value).startPc     := block.bits.startPc
         entryQueue(ptr.value).taken       := block.bits.taken
@@ -237,6 +253,16 @@ class Ftq(implicit p: Parameters) extends FtqModule
       }
     }
   }
+
+  // Frontend bandwidth at the two interfaces Ftq sits between: fetch blocks accepted from Bpu, and fetch blocks
+  // handed on to ICache. A 2-taken group raises the first directly; the second is what that is worth.
+  XSPerfAccumulate("bandwidth_blocksEnqueued", Mux(entryEnqueue, prediction.bits.numBlocks, 0.U))
+  XSPerfAccumulate(
+    "bandwidth_laterBlocksEnqueued",
+    Mux(entryEnqueue && prediction.bits.numBlocks > 1.U, prediction.bits.numBlocks - 1.U, 0.U)
+  )
+  XSPerfAccumulate("bandwidth_groupsEnqueued", entryEnqueue)
+  XSPerfAccumulate("bandwidth_enqueueStalledCycles", prediction.valid && !prediction.ready)
 
   // Enqueue contract: blocks are enqueued atomically into consecutive entries with no holes, a block only exists
   // because its predecessor jumped, and it starts where its predecessor jumped to. The last property is what lets
@@ -265,18 +291,29 @@ class Ftq(implicit p: Parameters) extends FtqModule
     // block, as block i's path history starts after the i taken blocks before it.
     (0 until MaxPredictionNum).foreach { i =>
       when(i.U < io.fromBpu.s3NumBlocks) {
-        metaQueueRedirect((io.fromBpu.s3FtqPtr + i.U).value) := io.fromBpu.meta.bits.redirectMeta(i)
+        val groupPtr = (io.fromBpu.s3FtqPtr + i.U).value
+        metaQueueRedirect(groupPtr) := io.fromBpu.meta.bits.redirectMeta(i)
+        // Commit meta belongs to the group for the same reason the recovery state does: any of its entries can be the
+        // one that commits, and this is what the return stack is trained from. An entry left holding what the index
+        // last carried would train it from a block that retired long ago.
+        metaQueueCommit(groupPtr) := io.fromBpu.meta.bits.commitMeta
+        // Likewise the performance meta. Leaving it stale does not change what the core does, but it does decide what
+        // every commit-time counter says about a group's later block, which is how the block gets judged.
+        s3PerfQueue(groupPtr).bpuPerf := io.fromBpu.perfMeta
+        s3PerfQueue(groupPtr).isCfi.foreach(_ := false.B)
+        s3PerfQueue(groupPtr).mispredict             := false.B
+        s3PerfQueue(groupPtr).nonCfiInfo.hasRedirect := false.B
+        s3PerfQueue(groupPtr).nonCfiInfo.cfiPosition := 0.U
       }
     }
     metaQueueResolve(s3BpuPtr)      := io.fromBpu.meta.bits.resolveMeta
     metaQueueResolveValid(s3BpuPtr) := true.B
-    metaQueueCommit(s3BpuPtr)       := io.fromBpu.meta.bits.commitMeta
-
-    s3PerfQueue(s3BpuPtr).bpuPerf := io.fromBpu.perfMeta
-    s3PerfQueue(s3BpuPtr).isCfi.foreach(_ := false.B)
-    s3PerfQueue(s3BpuPtr).mispredict             := false.B
-    s3PerfQueue(s3BpuPtr).nonCfiInfo.hasRedirect := false.B
-    s3PerfQueue(s3BpuPtr).nonCfiInfo.cfiPosition := 0.U
+    // The group's later block carries its own, so its branches train rather than being dropped for want of a meta.
+    when(io.fromBpu.s3LaterResolveMeta.valid) {
+      val laterPtr = (io.fromBpu.s3FtqPtr + 1.U).value
+      metaQueueResolve(laterPtr)      := io.fromBpu.s3LaterResolveMeta.bits
+      metaQueueResolveValid(laterPtr) := true.B
+    }
   }
 
   // The group sitting in s3 always leaves s3 in the next cycle, whether or not it overrides, and an override writes
@@ -307,6 +344,21 @@ class Ftq(implicit p: Parameters) extends FtqModule
     qPort.valid := ioPort.valid
     qPort.bits  := ioPort.bits // NOTE this ":=" is overloaded, we cannot use qPort := ioPort on a whole
   }
+  XSPerfAccumulate(
+    "bandwidth_blocksFetched",
+    Mux(io.toICache.toMainPipe.fire, Mux(io.fromICache.fromMainPipe.realTwoFetchValid, 2.U, 1.U), 0.U)
+  )
+  private val fetchHeadIsLater = entryIsLaterBlock(fetchPtr(0).value)
+  private val fetchNextIsLater = entryIsLaterBlock((fetchPtr(0) + 1.U).value)
+  XSPerfAccumulate(
+    "bandwidth_laterBlocksFetched",
+    Mux(
+      io.toICache.toMainPipe.fire,
+      fetchHeadIsLater.asUInt +&
+        Mux(io.fromICache.fromMainPipe.realTwoFetchValid, fetchNextIsLater.asUInt, 0.U),
+      0.U
+    )
+  )
 
   prefetchQueue.io.fdip.entries.zipWithIndex.foreach { case (qPort, i) =>
     qPort.bits := entryQueue(pfPtr(i).value)
@@ -389,7 +441,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   private val flushFromBpu = Wire(new BpuFlushInfo)
   for (stage <- 2 to 3) {
     val redirect = if (stage == 2) prediction.bits.s2Override else prediction.bits.s3Override
-    val ftqIdx   = if (stage == 2) io.fromBpu.s2FtqPtr else io.fromBpu.s3FtqPtr
+    val ftqIdx   = if (stage == 2) io.fromBpu.s2FtqPtr else s3OverrideBase
 
     flushFromBpu.stage(stage).valid := redirect
     flushFromBpu.stage(stage).bits  := ftqIdx
@@ -502,8 +554,14 @@ class Ftq(implicit p: Parameters) extends FtqModule
     trainCache.valid := false.B
   }
 
+  // A later block waits for the train port like any other: every block trains the predictors.
   io.toBpu.train.valid := trainCache.valid && !flushTrainCache
-  io.toBpu.train.bits  := trainCache.bits
+  XSPerfAccumulate(
+    "trainLaterBlockWaited",
+    trainCache.valid && trainCache.bits.meta.isLaterBlock && !io.toBpu.train.ready
+  )
+  XSPerfAccumulate("trainLaterBlockAccepted", io.toBpu.train.fire && trainCache.bits.meta.isLaterBlock)
+  io.toBpu.train.bits := trainCache.bits
 
   // default next state receives s3 prediction meta
   perfQueue := s3PerfQueue
@@ -602,10 +660,19 @@ class Ftq(implicit p: Parameters) extends FtqModule
   perf_backendRedirectBranchInfo.attribute   := backendRedirect.bits.attribute
   perf_backendRedirectBranchInfo.mispredict  := backendRedirect.bits.isMisPred
   perf_backendRedirectBranchInfo.debug_realCfiPc.foreach(_ := DontCare)
-  private val perf_backendRedirectBlame = BlameBpuSource(
-    backendRedirect.valid,
-    redirectPerfMeta,
-    perf_backendRedirectBranchInfo
+  // A later block's entry carries the prediction meta of the block its group started from, so a position resolved in
+  // this block and a position predicted for that one are offsets into different fetch blocks and cannot be compared.
+  // Blaming a predictor from that comparison is meaningless, and the comparison itself reads as an execution flow
+  // error, so the event is left to the catch-all rather than attributed.
+  private val redirectIsLaterBlock = entryIsLaterBlock(backendRedirect.bits.ftqIdx.value)
+  private val perf_backendRedirectBlame = Mux(
+    redirectIsLaterBlock,
+    BlameBpuSource.BlameType.BTB,
+    BlameBpuSource(
+      backendRedirect.valid && !redirectIsLaterBlock,
+      redirectPerfMeta,
+      perf_backendRedirectBranchInfo
+    )
   )
 
   private val commitPerfMeta = perfQueue(commitPtr(0).value)
@@ -654,7 +721,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
         flushFromBpu.shouldFlushByStage2(fetchPtr(0), true.B) ||
           flushFromBpu.shouldFlushByStage3(fetchPtr(0), true.B)
       )                                                                    -> TopDownCounters.OverrideBubble,
-      !ftqHasRoom                                                          -> TopDownCounters.FtqFullStall,
+      !Mux(io.fromBpu.predictionIsGroup, ftqHasRoom, ftqHasRoomForOne)     -> TopDownCounters.FtqFullStall,
       (pfPtr(0) === fetchPtr(0) && bpTrainStallCnt >= BpTrainStallLimit.U) -> TopDownCounters.FtqUpdateBubble
     )
   )
@@ -670,7 +737,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   // XSPerfCounters
   XSPerfSeqAccumulate(
     "squash_cycles_bp_wrong_redirect",
-    backendRedirect.valid && backendRedirect.bits.isMisPred,
+    backendRedirect.valid && backendRedirect.bits.isMisPred && !redirectIsLaterBlock,
     Seq(
       ("wrong_taken", redirect.bits.taken =/= redirectPerfMeta.bpPred.taken),
       ("wrong_position", redirectCfiOffset =/= redirectPerfMeta.bpPred.cfiPosition),
@@ -682,7 +749,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
 
   XSPerfSeqAccumulate(
     "squash_cycles_bp_wrong_redirect_wrong_target",
-    backendRedirect.valid && backendRedirect.bits.isMisPred &&
+    backendRedirect.valid && backendRedirect.bits.isMisPred && !redirectIsLaterBlock &&
       redirect.bits.taken === redirectPerfMeta.bpPred.taken &&
       redirectCfiOffset === redirectPerfMeta.bpPred.cfiPosition &&
       redirect.bits.attribute === redirectPerfMeta.bpPred.attribute &&
@@ -721,6 +788,81 @@ class Ftq(implicit p: Parameters) extends FtqModule
   XSPerfAccumulate("resolve_branch_mispredicts", backendRedirect.valid && backendRedirect.bits.isMisPred)
   XSPerfAccumulate("resolve_other_redirects", backendRedirect.valid && !backendRedirect.bits.isMisPred)
 
+  /* *** a group's blocks, told apart ***
+   * Everything below is split by whether the entry holds the first block of a group or one that followed it. A later
+   * block is predicted from a pair held in one pTAGE entry rather than from a lookup of its own address, and it is
+   * checked by a duplicate of the main predictors rather than by them, so nothing about it can be assumed to behave
+   * like a first block until it is counted separately.
+   */
+  private val commitIsLater      = entryIsLaterBlock(commitPtr(0).value)
+  private val commitPred         = commitPerfMeta.bpuPerf.bpPred
+  private val commitMispredInfo  = commitPerfMeta.mispredictBranchInfo
+  private val commitCfiNum       = PopCount(commitPerfMeta.isCfi)
+  private val commitMispredicted = commit && commitPerfMeta.mispredict
+
+  XSPerfAccumulate("grp_commit_blocks_first", commit && !commitIsLater)
+  XSPerfAccumulate("grp_commit_blocks_later", commit && commitIsLater)
+  XSPerfAccumulate("grp_commit_cfi_first", Mux(commit && !commitIsLater, commitCfiNum, 0.U))
+  XSPerfAccumulate("grp_commit_cfi_later", Mux(commit && commitIsLater, commitCfiNum, 0.U))
+  XSPerfAccumulate("grp_commit_mispred_first", commitMispredicted && !commitIsLater)
+  XSPerfAccumulate("grp_commit_mispred_later", commitMispredicted && commitIsLater)
+  XSPerfAccumulate("grp_commit_taken_first", commit && !commitIsLater && commitPred.taken)
+  XSPerfAccumulate("grp_commit_taken_later", commit && commitIsLater && commitPred.taken)
+
+  // why a block that committed had been mispredicted, in the order a predictor would have had to get them right
+  private val commitWrongTaken  = commitMispredInfo.taken =/= commitPred.taken
+  private val commitWrongPos    = commitMispredInfo.cfiPosition =/= commitPred.cfiPosition
+  private val commitWrongAttr   = commitMispredInfo.attribute =/= commitPred.attribute
+  private val commitWrongTarget = commitMispredInfo.target.toUInt =/= commitPred.target.toUInt
+  Seq("first" -> !commitIsLater, "later" -> commitIsLater).foreach { case (role, isRole) =>
+    XSPerfSeqAccumulate(
+      s"grp_commit_mispred_reason_$role",
+      commitMispredicted && isRole,
+      Seq(
+        ("wrong_taken", commitWrongTaken),
+        ("wrong_position", commitWrongPos),
+        ("wrong_attribute", commitWrongAttr),
+        ("wrong_target", commitWrongTarget)
+      ),
+      withPriority = true
+    )
+  }
+
+  // which stage of the predictor the committed block's answer came from
+  Seq("first" -> !commitIsLater, "later" -> commitIsLater).foreach { case (role, isRole) =>
+    XSPerfSeqAccumulate(
+      s"grp_commit_source_$role",
+      commit && isRole,
+      Seq(
+        ("s3Override", commitPerfMeta.bpuPerf.bpSource.s3Override),
+        ("s2Override", commitPerfMeta.bpuPerf.bpSource.s2Override),
+        ("s1", true.B)
+      ),
+      withPriority = true
+    )
+  }
+
+  // a redirect names one entry; whether that entry is a later block says whose prediction cost the flush
+  XSPerfAccumulate("grp_redirect_on_first", backendRedirect.valid && !redirectIsLaterBlock)
+  XSPerfAccumulate("grp_redirect_on_later", backendRedirect.valid && redirectIsLaterBlock)
+  XSPerfAccumulate(
+    "grp_redirect_mispred_on_first",
+    backendRedirect.valid && backendRedirect.bits.isMisPred && !redirectIsLaterBlock
+  )
+  XSPerfAccumulate(
+    "grp_redirect_mispred_on_later",
+    backendRedirect.valid && backendRedirect.bits.isMisPred && redirectIsLaterBlock
+  )
+
+  // the shape the predictor actually offered, as opposed to what it was able to propose
+  XSPerfAccumulate("grp_enqueue_size1", entryEnqueue && prediction.bits.numBlocks === 1.U)
+  XSPerfAccumulate("grp_enqueue_size2", entryEnqueue && prediction.bits.numBlocks === 2.U)
+  XSPerfAccumulate("grp_enqueue_blocked_no_room", prediction.valid && !prediction.ready && !ftqHasRoom)
+  XSPerfAccumulate(
+    "grp_enqueue_blocked_room_for_one_only",
+    prediction.valid && !prediction.ready && ftqHasRoomForOne && !ftqHasRoom
+  )
+
   // Commit-time statistics, should be correct-path only
   XSPerfSeqAccumulate(
     "commit_branch",
@@ -757,7 +899,8 @@ class Ftq(implicit p: Parameters) extends FtqModule
   // A group's later blocks are enqueued without Bpu meta of their own, so their perf meta describes whichever block
   // last held the index. Attributing a mispredict from one would blame a prediction that was never made.
   private val perf_commitHasMispredict =
-    commit && commitPerfMeta.mispredict && metaQueueResolveValid(commitPtr(0).value)
+    commit && commitPerfMeta.mispredict && metaQueueResolveValid(commitPtr(0).value) &&
+      !metaQueueResolve(commitPtr(0).value).isLaterBlock
   private val perf_commitHasMispredictConditional =
     perf_commitHasMispredict && commitPerfMeta.mispredictBranchInfo.attribute.isConditional
   private val perf_commitHasEarlierNonCfiRedirect =
