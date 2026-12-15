@@ -34,6 +34,9 @@ class Phr(implicit p: Parameters) extends PhrModule with HasPhrParameters with H
     val phr:          UInt                  = Output(UInt(PhrHistoryLength.W))
     // the meta each block of the s1 group starts from, so a redirect inside that block can rebuild its history
     val phrMeta:        Vec[PhrMeta]          = Output(Vec(MaxPredictionNum, new PhrMeta))
+    // the folded history each block of the s1 group starts from, for a lookup made at that block
+    val s1_blockFoldedPhr: Vec[PhrAllFoldedHistories] =
+      Output(Vec(MaxPredictionNum, new PhrAllFoldedHistories(AllFoldedHistoryInfo)))
     val train:          PhrUpdate             = Input(new PhrUpdate)    // redirect from backend
     val s1Train:        S1Train               = Input(new S1Train)
     val commit:         Valid[Train]          = Input(Valid(new Train)) // trian bp data from reslove
@@ -279,7 +282,8 @@ class Phr(implicit p: Parameters) extends PhrModule with HasPhrParameters with H
       s1_blockHash.take(n).foldLeft(0.U(GroupHashWidth.W))((acc, hash) => shiftInHash(acc, hash, GroupHashWidth))
     meta.phrPtr     := s1AdvancedPtr(n)
     meta.phrLowBits := s1AdvancedLowBits(n, precedingHash)
-    meta.predFoldedHist.foreach(_ := foldGroup(s1_foldedPhrReg, s1_oldestBitsVec, precedingHash, n))
+    io.s1_blockFoldedPhr(n) := foldGroup(s1_foldedPhrReg, s1_oldestBitsVec, precedingHash, n)
+    meta.predFoldedHist.foreach(_ := io.s1_blockFoldedPhr(n))
   }
 
   // Every update is the same shape: shift the history by one Shamt per taken block and XOR the group hash over the
@@ -363,6 +367,9 @@ class Phr(implicit p: Parameters) extends PhrModule with HasPhrParameters with H
       s1_valid           -> s1_foldedPhrReg
     )
   )
+
+  // the first block starts from the group's own state
+  io.s1_blockFoldedPhr.head := s1_foldedPhrReg
 
   io.phr            := phr.asUInt
   io.s0_foldedPhr   := s0_foldedPhr

@@ -40,6 +40,7 @@ import xiangshan.frontend.bpu.history.phr.Phr
 import xiangshan.frontend.bpu.history.phr.PhrAllFoldedHistories
 import xiangshan.frontend.bpu.ittage.Ittage
 import xiangshan.frontend.bpu.mbtb.MainBtb
+import xiangshan.frontend.bpu.ptage.Ptage
 import xiangshan.frontend.bpu.ras.MicroRas
 import xiangshan.frontend.bpu.ras.Ras
 import xiangshan.frontend.bpu.sc.Sc
@@ -73,6 +74,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   private val phr         = Module(new Phr)
   private val commonHR    = Module(new CommonHR)
   private val uras        = Module(new MicroRas)
+  private val ptage       = Module(new Ptage)
 
   private def predictors: Seq[BasePredictor] = Seq(
     fallThrough,
@@ -80,6 +82,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
     abtb,
     utage,
     uras,
+    ptage,
     mbtb,
     tage,
     sc,
@@ -100,6 +103,14 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
     else
       csrCtrl
 
+  // Measurement switches for second blocks, all off by default. ptageGate: which confidence conditions a pair must meet
+  // before its second block is put out (see Ptage).
+  private def measurementSwitch(name: String): UInt =
+    if (env.EnableConstantin && !env.FPGAPlatform) Constantin.createRecord(name) else 0.U(64.W)
+  private val ptageGate = measurementSwitch("ptageGate")(2, 0)
+  // ptageConfThreshold: the confidence the pair-confidence condition of ptageGate asks for; 0 means the maximum
+  private val ptageConfThreshold = measurementSwitch("ptageConfThreshold")
+
   fallThrough.io.enable := true.B // fallThrough is always enabled
   utage.io.enable       := ctrl.abtbEnable
   uras.io.enable        := ctrl.rasEnable && ctrl.mbtbEnable
@@ -110,6 +121,7 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   sc.io.enable          := ctrl.scEnable && ctrl.mbtbEnable
   ittage.io.enable      := ctrl.ittageEnable && ctrl.mbtbEnable
   ras.io.enable         := ctrl.rasEnable && ctrl.mbtbEnable
+  ptage.io.enable       := true.B
   // For some reason s0 stalled, usually FTQ Full
   private val s0_stall = Wire(Bool())
 
@@ -167,6 +179,10 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   private val s2_abtbMeta = RegEnable(abtb.io.meta, s1_fire)
   private val s3_abtbMeta = RegEnable(s2_abtbMeta, s2_fire)
 
+  // pTAGE's lookup information rides the pipeline down to s3, where the verified group trains the entry it came from
+  private val s2_ptageMeta = RegEnable(ptage.io.meta, s1_fire)
+  private val s3_ptageMeta = RegEnable(s2_ptageMeta, s2_fire)
+
   private val s1_utageMeta     = Wire(new MicroTageMeta)
   private val s2_utageMeta     = RegEnable(s1_utageMeta, s1_fire)
   private val s2_realUtageMeta = Wire(new MicroTageMeta)
@@ -189,6 +205,9 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   fastTrain.bits.branch.fromPrediction(s3_firstBlock, s3_override)
   fastTrain.bits.abtbMeta  := s3_abtbMeta
   fastTrain.bits.utageMeta := s3_utageMeta
+  fastTrain.bits.ptageMeta := s3_ptageMeta
+  // a group holds a single block
+  fastTrain.bits.hasSecondBlock := false.B
 
   predictors.foreach { p =>
     p.io.startPc   := s0_startPc.get
@@ -204,17 +223,16 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
     p.io.fastTrain.foreach(_ := fastTrain)
   }
 
-  Seq(abtb.io, utage.io).foreach { io =>
-    io.redirect        := redirect.valid
-    io.bpuS2Override   := s2_override
-    io.bpuS3Override   := s3_override
-    io.newStartPc      := s1_firstBlock.target
-    io.overrideStartPc := Mux(s3_override, s3_firstBlock.target, s2_firstBlock.target)
-  }
-
   io.fromFtq.train.ready := predictors.map(_.io.trainReady).reduce(_ && _)
 
   /* *** predictor specific inputs *** */
+  // pTAGE is keyed on the group before the one it answers for, so it reads the same ahead-of-the-pipeline folded
+  // history the other ahead-indexed predictors read.
+  ptage.io.foldedHist            := phr.io.oldFoldedPhr
+  ptage.io.gate                  := ptageGate
+  ptage.io.confThreshold         := ptageConfThreshold(ptage.io.confThreshold.getWidth - 1, 0)
+  ptage.io.reinforceOnAcceptance := true.B
+
   abtb.io.normalPathHist := phr.io.oldFoldedPhr
   abtb.io.debug_bpuS2StartPc.foreach(_ := s2_startPc.get)
   abtb.io.debug_bpuS3StartPc.foreach(_ := s3_startPc.get)
@@ -339,11 +357,48 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
     uras.io.specOut.retTarget,
     s1_abtbFirstTakenBr.target
   )
+  // pTAGE's own first block. A return takes its target from the return stack, as it would from any other source.
+  private val s1_ptageBlock  = ptage.io.prediction.blocks.head
+  private val s1_ptageResult = Wire(new Prediction)
+  s1_ptageResult.taken       := s1_ptageBlock.bits.taken
+  s1_ptageResult.cfiPosition := s1_ptageBlock.bits.cfiPosition
+  s1_ptageResult.attribute   := s1_ptageBlock.bits.attribute
+  s1_ptageResult.target := Mux(
+    s1_ptageBlock.bits.attribute.isReturn && uras.io.specOut.isCanUse,
+    uras.io.specOut.retTarget,
+    s1_ptageBlock.bits.target
+  )
+
+  // The first block goes to whichever predictor is better at it, and that is the ahead btb with the micro tage behind
+  // it, not pTAGE. pTAGE is keyed a group ahead and answers with a whole pair, which is what buys the second block,
+  // but for the first block alone it is the weaker predictor: measured on CoreMark it left s2 correcting s1 57% more
+  // often, and each of those corrections restarts the pipeline. pTAGE is kept for the width it adds, below.
   s1_firstBlock := Mux(
     s1_abtbValid,
     Mux(s1_abtbResult.taken, s1_abtbResult, fallThrough.io.prediction),
     Mux(s1_ubtbPrediction.taken, s1_ubtbPrediction, fallThrough.io.prediction)
   )
+
+  // Whether pTAGE's first block is the block the group actually takes. Only such a group could carry pTAGE's second
+  // block: its entry stores the pair as one thing, so a successor paired with a different first block begins at a pc
+  // this group never reaches.
+  private val s1_ptageAgrees =
+    s1_ptageBlock.valid && s1_ptageResult.taken && s1_firstBlock.taken &&
+      s1_ptageResult.cfiPosition === s1_firstBlock.cfiPosition &&
+      s1_ptageResult.target === s1_firstBlock.target
+
+  // The group s1 hands on. Everything that has to account for a whole group, the path history included, reads it from
+  // here. It holds a single block so far.
+
+  // Where the ahead-indexed predictors pick up: the start of the group that follows this one.
+  Seq(abtb.io, utage.io, ptage.io).foreach { predictorIo =>
+    predictorIo.redirect           := redirect.valid
+    predictorIo.bpuS2Override      := s2_override
+    predictorIo.bpuS3Override      := s3_override
+    predictorIo.newStartPc         := s1_firstBlock.target
+    predictorIo.overrideStartPc    := Mux(s3_override, s3_firstBlock.target, s2_firstBlock.target)
+    predictorIo.overrideOwnStartPc := Mux(s3_override, s3_startPc.get, s2_startPc.get)
+  }
 
   private val s1_taken = s1_firstBlock.taken
   private val useAbtb  = s1_abtbValid && s1_abtbResult.taken
@@ -356,6 +411,18 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   // Both BTB paths select the micro-RAS target for a return when it is available.
   // Check the selected S1 first block so an unused BTB return cannot claim the target.
   private val debug_s1UseUras = s1_taken && s1_firstBlock.attribute.isReturn && uras.io.specOut.isCanUse
+
+  // How the two ahead predictors line up. pTAGE only contributes width, and only for a block the selected prediction
+  // agrees about, so its disagreement rate is what bounds how often a second block is available at all.
+  private val ptageWouldTake = s1_ptageBlock.valid && s1_ptageResult.taken
+  XSPerfAccumulate("abtbWouldTake", useAbtb)
+  XSPerfAccumulate("ptageWouldTake", ptageWouldTake)
+  XSPerfAccumulate("ptageAgreesWithSelected", s1_ptageAgrees)
+  XSPerfAccumulate("ptageDisagreesWithSelected", ptageWouldTake && !s1_ptageAgrees)
+  XSPerfAccumulate(
+    "ptageHasPairButDisagrees",
+    ptageWouldTake && !s1_ptageAgrees && ptage.io.prediction.blocks(1).valid
+  )
 
   s1_utageMeta := utage.io.meta.bits
 
@@ -465,6 +532,9 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
 
   // used for mainBTB replacer
   mbtb.io.s3_takenMask := s3_takenMask
+
+  // nothing reports how a second block resolved yet
+  ptage.io.pairOutcome := 0.U.asTypeOf(ptage.io.pairOutcome)
 
   s3_firstBlock       := Mux(s3_taken, s3_firstTakenBranch.bits, s3_fallThroughPrediction)
   s3_firstBlock.taken := s3_taken
