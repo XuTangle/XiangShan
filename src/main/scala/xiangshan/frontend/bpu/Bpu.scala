@@ -435,7 +435,14 @@ class Bpu(implicit p: Parameters) extends BpuModule with HalfAlignHelper {
   // ever offered, which separates what the machinery costs from what the second block costs.
   private val secondBlockOff =
     if (env.EnableConstantin && !env.FPGAPlatform) Constantin.createRecord("secondBlockOff")(0) else false.B
-  private val s1_emitSecond = !secondBlockOff && usePtage && s1_secondBlock.valid && !s1_firstMovesRas
+  private val s1_secondBlockUsable = !secondBlockOff && usePtage && s1_secondBlock.valid && !s1_firstMovesRas
+  // A second block buys a prediction cycle, which is only worth anything while fetch is close to running dry, and
+  // costs a redirect wherever it is put out. Hold it back once enough blocks are already waiting.
+  private val s1_emitSecond = s1_secondBlockUsable && io.fromFtq.secondBlockAllowed
+  XSPerfAccumulate(
+    "secondBlockHeldByRunAhead",
+    s1_fire && s1_secondBlockUsable && !io.fromFtq.secondBlockAllowed
+  )
 
   /* *** the funnel a second block has to pass ***
    * pTAGE holds a pair, but a pair is only offered when the first block of that pair is the block the top level chose

@@ -211,6 +211,13 @@ class Ftq(implicit p: Parameters) extends FtqModule
   private val bpuS3Redirect = prediction.valid && prediction.bits.s3Override
 
   io.toBpu.bpuPtr := bpuPtr(0)
+
+  // Registered like the run-ahead throttle, so Bpu reads it as a plain register output; a cycle of lag only moves the
+  // point where second blocks start or stop by one block.
+  private val secondBlockAllowed = RegInit(true.B)
+  secondBlockAllowed := (TwoTakenMaxRunAhead == 0).B ||
+    distanceBetween(bpuPtr(0), fetchPtr(0)) < TwoTakenMaxRunAhead.U
+  io.toBpu.secondBlockAllowed := secondBlockAllowed
   private val bpuEnqueue = prediction.fire && !redirect.valid
 
   // The first entry an s3 override takes back. A correction that only concerns a later block of the group leaves the
