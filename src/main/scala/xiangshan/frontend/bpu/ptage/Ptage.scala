@@ -447,11 +447,12 @@ class Ptage(implicit p: Parameters) extends BasePredictor with HasPtageParameter
     heldMeta.p2CfiPosition === t0_branch.cfiPosition &&
     heldMeta.p2Attribute.asUInt === t0_branch.attribute.asUInt &&
     heldMeta.p2NextPcLow === getEntryNextPc(t0_nextPc)
-  private val confNext =
-    Mux(doStrengthen && t0_continuesPending && successorMatches, confInc(heldMeta.p2Conf), 0.U)
-  private val t1_conf = RegInit(0.U.asTypeOf(Valid(UInt(PairConfWidth.W))))
+  // Only the direction is decided here. The count itself moves at t1 from its current value, since the one read
+  // alongside the lookup may since have been cleared by the backend.
+  private val confRaise = doStrengthen && t0_continuesPending && successorMatches
+  private val t1_conf   = RegInit(0.U.asTypeOf(Valid(Bool())))
   t1_conf.valid                                := writeHappens && !heldPairConfirmed
-  when(t0_valid && pending.valid)(t1_conf.bits := confNext)
+  when(t0_valid && pending.valid)(t1_conf.bits := confRaise)
 
   t1_write.valid := writeHappens
   when(t0_valid && pending.valid) {
@@ -461,15 +462,18 @@ class Ptage(implicit p: Parameters) extends BasePredictor with HasPtageParameter
     t1_write.bits.entry  := entry
   }
 
+  private val t1_confAddr = usefulAddr(t1_write.bits.bank, t1_write.bits.setIdx)
   when(t1_write.valid && t1_conf.valid) {
-    pairConf(t1_write.bits.table)(usefulAddr(t1_write.bits.bank, t1_write.bits.setIdx)) := t1_conf.bits
+    pairConf(t1_write.bits.table)(t1_confAddr) :=
+      Mux(t1_conf.bits, confInc(pairConf(t1_write.bits.table)(t1_confAddr)), 0.U)
   }
-  // the backend's verdict wins over a pairing update to the same entry in the same cycle
+  // A second block that was put out and turned out wrong clears its pair, winning over a pairing update to the same
+  // entry in the same cycle. One that turned out right leaves the count where it is: it had to have reached the
+  // threshold to be put out at all, and the count saturates there.
   private val outcome     = io.pairOutcome.bits
   private val outcomeAddr = usefulAddr(outcome.tag.bankIdx, outcome.tag.setIdx)
-  when(io.pairOutcome.valid) {
-    pairConf(outcome.tag.table)(outcomeAddr) :=
-      Mux(outcome.correct, confInc(pairConf(outcome.tag.table)(outcomeAddr)), 0.U)
+  when(io.pairOutcome.valid && !outcome.correct) {
+    pairConf(outcome.tag.table)(outcomeAddr) := 0.U
   }
 
   /* *** t2: hand the write to the banks ***
@@ -563,9 +567,9 @@ class Ptage(implicit p: Parameters) extends BasePredictor with HasPtageParameter
   )
   XSPerfHistogram("pairConfAtOffer", s1_providerConf, perf_offered, 0, PairConfMax + 1)
   XSPerfHistogram("pairConfAtEmit", s1_providerConf, s1_fire && s1_p2Usable, 0, PairConfMax + 1)
-  XSPerfAccumulate("pairConfPairingRaise", t1_write.valid && t1_conf.valid && t1_conf.bits =/= 0.U)
-  XSPerfAccumulate("pairConfPairingClear", t1_write.valid && t1_conf.valid && t1_conf.bits === 0.U)
-  XSPerfAccumulate("pairConfBackendRaise", io.pairOutcome.valid && outcome.correct)
+  XSPerfAccumulate("pairConfPairingRaise", t1_write.valid && t1_conf.valid && t1_conf.bits)
+  XSPerfAccumulate("pairConfPairingClear", t1_write.valid && t1_conf.valid && !t1_conf.bits)
+  XSPerfAccumulate("pairConfBackendKeep", io.pairOutcome.valid && outcome.correct)
   XSPerfAccumulate("pairConfBackendClear", io.pairOutcome.valid && !outcome.correct)
   XSPerfAccumulate("predP2SuppressedByAttribute", s1_fire && s1_p1Usable && s1_providerEntry.p2Valid && !s1_p2Usable)
   XSPerfAccumulate(

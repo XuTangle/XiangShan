@@ -35,7 +35,10 @@ case class PtageParameters(
     // run of bad luck.
     UsefulResetThreshold: Int = 256,
     // width of the count of consecutive times an entry's second block has turned out right
-    PairConfWidth: Int = 5,
+    PairConfWidth: Int = 4,
+    // how many of those an entry needs before its second block is put out; the count saturates there, so a pair that
+    // has earned its place stops moving and only a wrong one takes it away
+    PairConfThreshold: Int = 10,
     // One table per history span, each indexed by the folded history of its own span, which is what makes the
     // geometric-history structure of TAGE. The path history maintains a fold per span at each width a table reads.
     Spans: Seq[Int] = Seq(8, 20, 40)
@@ -45,6 +48,10 @@ case class PtageParameters(
   require(isPow2(NumBanks), "pTAGE banks are selected by pc bits, so the count must be a power of two")
   require(isPow2(NumSets), "pTAGE sets are selected by a folded history XOR, so the count must be a power of two")
   require(CounterWidth > 1, "a direction counter needs a strength bit as well as a direction bit")
+  require(
+    PairConfThreshold < (1 << PairConfWidth),
+    "the pair confidence saturates at its threshold, so the count must be able to hold it"
+  )
 
   // The folds a lookup reads: its set index, and the two tag widths a tag compare needs. The path history maintains
   // exactly this set on pTAGE's behalf, so the two stay configured together.
@@ -71,7 +78,8 @@ trait HasPtageParameters extends HasBpuParameters {
   def WriteBufferSize:      Int = ptageParameters.WriteBufferSize
   def UsefulResetThreshold: Int = ptageParameters.UsefulResetThreshold
   def PairConfWidth:        Int = ptageParameters.PairConfWidth
-  def PairConfMax:          Int = (1 << PairConfWidth) - 1
+  def PairConfThreshold:    Int = ptageParameters.PairConfThreshold
+  def PairConfMax:          Int = PairConfThreshold
 
   def Spans:      Seq[Int] = ptageParameters.Spans
   def NumTables:  Int      = Spans.length
