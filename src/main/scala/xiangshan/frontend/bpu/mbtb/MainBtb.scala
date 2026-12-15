@@ -27,9 +27,7 @@ import xiangshan.frontend.bpu.BasePredictor
 import xiangshan.frontend.bpu.BasePredictorIO
 import xiangshan.frontend.bpu.Prediction
 
-/** With `mirrorOf` set, a read-only copy of that main btb: every bank copies the original's arrays. */
-class MainBtb(mirrorOf: Option[MainBtb] = None)(implicit p: Parameters) extends BasePredictor
-    with HasMainBtbParameters with Helpers {
+class MainBtb(implicit p: Parameters) extends BasePredictor with HasMainBtbParameters with Helpers {
   class MainBtbIO(implicit p: Parameters) extends BasePredictorIO {
     // prediction specific bundle
     val result: Vec[Valid[Prediction]] = Output(Vec(NumBtbResultEntries, Valid(new Prediction)))
@@ -40,11 +38,6 @@ class MainBtb(mirrorOf: Option[MainBtb] = None)(implicit p: Parameters) extends 
 
     // final s3_takenMask (mbtb + tage + sc), used to touch replacer accurately
     val s3_takenMask: Vec[Bool] = Input(Vec(NumBtbResultEntries, Bool()))
-
-    // A group's later block trains by reading its entries back rather than from the meta it carries. What was read is
-    // handed on, so that tage, which trains alongside, judges the same block by the same entries.
-    val laterReread:   Bool        = Input(Bool())
-    val t1_rereadMeta: MainBtbMeta = Output(new MainBtbMeta)
   }
 
   val io: MainBtbIO = IO(new MainBtbIO)
@@ -56,14 +49,11 @@ class MainBtb(mirrorOf: Option[MainBtb] = None)(implicit p: Parameters) extends 
   addrFields.show(indent = 4)
 
   /* *** submodules *** */
-  private val alignBanks: Seq[MainBtbAlignBank] = Seq.tabulate(NumAlignBanks) { alignIdx =>
-    Module(new MainBtbAlignBank(alignIdx, mirrorOf.map(_.alignBanks(alignIdx))))
-  }
+  private val alignBanks = Seq.tabulate(NumAlignBanks)(alignIdx => Module(new MainBtbAlignBank(alignIdx)))
 
   io.sramResetDone := alignBanks.map(_.io.sramResetDone).reduce(_ && _)
 
-  private val t0_reread = io.train.meta.isLaterBlock && io.laterReread
-  io.trainReady := !(t0_reread && alignBanks.map(_.io.t0_trainReadConflict).reduce(_ || _))
+  io.trainReady := true.B
 
   alignBanks.foreach { b =>
     b.io.stageCtrl := io.stageCtrl
@@ -133,26 +123,20 @@ class MainBtb(mirrorOf: Option[MainBtb] = None)(implicit p: Parameters) extends 
   private val t0_posBitsHigherVec = t0_rotator.rotate(VecInit.tabulate(NumAlignBanks)(_.U(AlignBankIdxLen.W)))
 
   alignBanks.zipWithIndex.foreach { case (b, i) =>
-    b.io.t0_startPc            := t0_startPcVec(i)
-    b.io.t0_trainRead          := t0_reread
-    b.io.t0_trainPosHigherBits := t0_posBitsHigherVec(i)
-    b.io.t0_trainCrossPage     := isCrossPage(t0_startPcVec(i), t0_startPc)
+    b.io.t0_startPc := t0_startPcVec(i)
   }
 
   /* *** t1 ***
    * calculate write data and write to alignBanks
    */
-  private val t1_fire   = RegNext(t0_fire, init = false.B)
-  private val t1_train  = RegEnable(t0_train, t0_fire)
-  private val t1_reread = RegEnable(t0_reread, false.B, t0_fire)
+  private val t1_fire  = RegNext(t0_fire, init = false.B)
+  private val t1_train = RegEnable(t0_train, t0_fire)
 
   private val t1_rotator          = RegEnable(t0_rotator, t0_fire)
   private val t1_startPcVec       = RegEnable(t0_startPcVec, t0_fire)
   private val t1_posBitsHigherVec = RegEnable(t0_posBitsHigherVec, t0_fire)
 
-  io.t1_rereadMeta.entries := VecInit(alignBanks.map(_.io.t1_rereadMeta))
-  private val t1_meta = Wire(new MainBtbMeta)
-  t1_meta := Mux(t1_reread, io.t1_rereadMeta, t1_train.meta.mbtb)
+  private val t1_meta           = t1_train.meta.mbtb
   private val t1_mispredictInfo = t1_train.mispredictBranch
 
   private val t1_writeAlignBankIdx  = getAlignBankIndexFromPosition(t1_mispredictInfo.bits.cfiPosition)

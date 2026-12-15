@@ -17,23 +17,15 @@ package xiangshan.frontend.bpu.tage
 
 import chisel3._
 import chisel3.util._
-import chisel3.util.experimental.BoringUtils
 import org.chipsalliance.cde.config.Parameters
 import utility.XSPerfAccumulate
 import utility.sram.FoldedSRAMTemplate
 import utility.sram.SRAMTemplate
 import xiangshan.frontend.bpu.TageTableInfo
-import xiangshan.frontend.bpu.block2.SramMirror
 
-/** One TAGE table.
-  *
-  * With `mirrorOf` set, the table is a read-only copy of that table: its arrays take exactly the writes that land in
-  * the original's, and whatever it would write itself is discarded. See [[SramMirror]].
-  */
 class TageTable(
     tableIdx:          Int,
-    implicit val info: TageTableInfo, // declare info as implicit val to pass it to Bundles / methods like TableReadReq
-    mirrorOf:          Option[TageTable] = None
+    implicit val info: TageTableInfo // declare info as implicit val to pass it to Bundles / methods like TableReadReq
 )(implicit p: Parameters) extends TageModule with TableHelper {
   class TageTableIO extends TageBundle {
     val readReq:  Vec[Valid[TableReadReq]] = Flipped(Vec(2, Valid(new TableReadReq)))
@@ -61,8 +53,7 @@ class TageTable(
         new TageEntry,
         set = NumSets,
         way = 1,
-        singlePort = mirrorOf.isEmpty,
-        conflictBehavior = SramMirror.conflictBehavior(mirrorOf.isDefined),
+        singlePort = true,
         shouldReset = true,
         withClockGate = true,
         hasMbist = hasMbist,
@@ -79,8 +70,7 @@ class TageTable(
         set = NumSets,
         width = NumUsefulCtrSramFolds,
         way = 1,
-        singlePort = mirrorOf.isEmpty,
-        conflictBehavior = SramMirror.conflictBehavior(mirrorOf.isDefined),
+        singlePort = true,
         shouldReset = true,
         withClockGate = true,
         hasMbist = hasMbist,
@@ -94,14 +84,8 @@ class TageTable(
 
   io.usefulResetInFlight := usefulResetInFlightMask.reduce(_ || _)
 
-  // A copy runs no sweep of its own, but it reads as zero wherever the original does, since that is what the original
-  // would have answered.
-  private val readZeroMask =
-    mirrorOf.map(m => BoringUtils.tapAndRead(m.usefulResetInFlightMask)).getOrElse(usefulResetInFlightMask)
-  private val readZeroStart =
-    mirrorOf.map(m => BoringUtils.tapAndRead(m.io.usefulResetStart)).getOrElse(io.usefulResetStart)
   private val readDuringUsefulReset = io.readReq.map { readReq =>
-    readReq.valid && (readZeroStart || (readReq.bits.bankMask & readZeroMask.asUInt).orR)
+    readReq.valid && (io.usefulResetStart || (readReq.bits.bankMask & usefulResetInFlightMask.asUInt).orR)
   }
 
   // use a write buffer to store a entrySram write request
@@ -209,22 +193,6 @@ class TageTable(
       )
       XSPerfAccumulate(s"entry_sram_write_bank${bankIdx}_way${wayIdx}", entryWay.io.w.req.fire)
       XSPerfAccumulate(s"useful_sram_write_bank${bankIdx}_way${wayIdx}", usefulWay.io.w.req.fire && !usefulResetValid)
-    }
-  }
-
-  // A copy discards its own writes and takes the original's instead, overriding everything connected above. Its write
-  // buffers are fed exactly what the original's are and drain when the original's do, so they hold the same pending
-  // writes and a read here is bypassed exactly as the same read of the original would be.
-  mirrorOf.foreach { original =>
-    require(original.entrySram.flatten.size == entrySram.flatten.size, "a copy must have the original's shape")
-    entrySram.flatten.zip(original.entrySram.flatten).foreach { case (copy, from) => SramMirror(copy.io.w, from.io.w) }
-    usefulCtrSram.flatten.zip(original.usefulCtrSram.flatten).foreach { case (copy, from) =>
-      SramMirror(copy.io.w, from.io.w)
-    }
-    writeBuffers.flatten.zip(original.writeBuffers.flatten).foreach { case (copy, from) =>
-      copy.io.write       := BoringUtils.tapAndRead(from.io.write)
-      copy.io.resetUseful := BoringUtils.tapAndRead(from.io.resetUseful)
-      copy.io.drain.ready := BoringUtils.tapAndRead(from.io.drain.ready)
     }
   }
 

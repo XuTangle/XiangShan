@@ -49,17 +49,10 @@ class Ptage(implicit p: Parameters) extends BasePredictor with HasPtageParameter
     val prediction: PtagePrediction = Output(new PtagePrediction)
     val meta:       PtageMeta       = Output(new PtageMeta)
 
-    // Which conditions a pair must meet before its second block is put out, one bit each: the second block's counter
-    // is saturated, the provider is not the shortest table, the pair's confidence is at its maximum.
-    val gate: UInt = Input(UInt(3.W))
-    // the confidence a pair needs for the third condition; zero means the counter's maximum
-    val confThreshold: UInt = Input(UInt(PairConfWidth.W))
-    // whether s3 checks second blocks; if it does, a pair it accepted is reinforced, if not, acceptance means nothing
-    val reinforceOnAcceptance: Bool = Input(Bool())
     // the entry behind blocks(1), valid with it
     val pairTag: PtagePairTag = Output(new PtagePairTag)
-    // how a second block this predictor put out resolved
-    val pairOutcome: Valid[PtagePairOutcome] = Input(Valid(new PtagePairOutcome))
+    // a second block this predictor put out was squashed, so the pair it came from was wrong
+    val pairSquash: Valid[PtagePairSquash] = Input(Valid(new PtagePairSquash))
   }
   val io: PtageIO = IO(new PtageIO)
 
@@ -221,24 +214,20 @@ class Ptage(implicit p: Parameters) extends BasePredictor with HasPtageParameter
       // presenting one of those as a second block.
       s1_providerEntry.p2.attribute.isConditional
 
-  // A second block that nothing checks before fetch has to be right on its own, since a wrong one costs a backend
-  // redirect and a right one saves at most a prediction cycle. The gate decides which pairs are sure enough.
-  private val s1_providerOH    = UIntToOH(s1_provider.bits, NumTables)
-  private val s1_providerConf  = Mux1H(s1_providerOH, s1_pairConf)
-  private val s1_confThreshold = Mux(io.confThreshold === 0.U, PairConfMax.U, io.confThreshold)
-  private val s1_p2Saturated   = s1_providerEntry.p2.counter.isSaturatePositive
-  private val s1_gatePass =
-    (!io.gate(0) || s1_p2Saturated) &&
-      (!io.gate(1) || s1_provider.bits =/= 0.U) &&
-      (!io.gate(2) || s1_providerConf >= s1_confThreshold)
-  private val s1_p2Usable = s1_p2Offered && s1_gatePass
+  // Nothing checks a second block before fetch, so the confidence is what stands in for a check: a wrong one costs a
+  // backend redirect while a right one saves at most a prediction cycle. Only a pair whose confidence has reached
+  // the threshold, and therefore saturated there, is put out at all.
+  private val s1_providerOH   = UIntToOH(s1_provider.bits, NumTables)
+  private val s1_providerConf = Mux1H(s1_providerOH, s1_pairConf)
+  private val s1_p2Saturated  = s1_providerEntry.p2.counter.isSaturatePositive
+  private val s1_confident    = s1_providerConf === PairConfThreshold.U
+  private val s1_p2Usable     = s1_p2Offered && s1_confident
 
   io.pairTag.table             := s1_provider.bits
   io.pairTag.bankIdx           := s1_bankIdx
   io.pairTag.setIdx            := Mux1H(s1_providerOH, s1_setIdx)
   io.pairTag.conf              := s1_providerConf
   io.pairTag.p2Saturated       := s1_p2Saturated
-  io.pairTag.verifierConfirmed := false.B
 
   private def decode(block: PtageBlock, target: PrunedAddr): Prediction = {
     val prediction = Wire(new Prediction)
@@ -430,7 +419,7 @@ class Ptage(implicit p: Parameters) extends BasePredictor with HasPtageParameter
   entry.p2.nextPcLow   := Mux(heldPairConfirmed, heldMeta.p2NextPcLow, getEntryNextPc(t0_nextPc))
   entry.p2.counter := Mux(
     heldPairConfirmed,
-    Mux(io.reinforceOnAcceptance, heldMeta.p2Counter.getUpdate(true.B), heldMeta.p2Counter),
+    heldMeta.p2Counter.getUpdate(true.B),
     Mux(
       writeFresh || !heldMeta.p2Valid,
       Mux(t0_branch.taken, PtageCounter.WeakPositive, PtageCounter.WeakNegative),
@@ -467,13 +456,13 @@ class Ptage(implicit p: Parameters) extends BasePredictor with HasPtageParameter
     pairConf(t1_write.bits.table)(t1_confAddr) :=
       Mux(t1_conf.bits, confInc(pairConf(t1_write.bits.table)(t1_confAddr)), 0.U)
   }
-  // A second block that was put out and turned out wrong clears its pair, winning over a pairing update to the same
-  // entry in the same cycle. One that turned out right leaves the count where it is: it had to have reached the
-  // threshold to be put out at all, and the count saturates there.
-  private val outcome     = io.pairOutcome.bits
-  private val outcomeAddr = usefulAddr(outcome.tag.bankIdx, outcome.tag.setIdx)
-  when(io.pairOutcome.valid && !outcome.correct) {
-    pairConf(outcome.tag.table)(outcomeAddr) := 0.U
+  // A second block that was put out and then squashed clears its pair, winning over a pairing update to the same
+  // entry in the same cycle. Nothing raises the count from here: a pair that keeps being right simply keeps the
+  // count it reached, which is what let it out in the first place.
+  private val squashed     = io.pairSquash.bits
+  private val squashedAddr = usefulAddr(squashed.tag.bankIdx, squashed.tag.setIdx)
+  when(io.pairSquash.valid) {
+    pairConf(squashed.tag.table)(squashedAddr) := 0.U
   }
 
   /* *** t2: hand the write to the banks ***
@@ -557,20 +546,19 @@ class Ptage(implicit p: Parameters) extends BasePredictor with HasPtageParameter
   private val perf_offered = s1_fire && s1_p2Offered
   XSPerfAccumulate("pairOffered", perf_offered)
   XSPerfAccumulate("pairEmitted", s1_fire && s1_p2Usable)
-  XSPerfAccumulate("pairGateHeldBack", perf_offered && !s1_gatePass)
+  XSPerfAccumulate("pairHeldBackByConfidence", perf_offered && !s1_confident)
   XSPerfAccumulate("pairOfferedNotSaturated", perf_offered && !s1_p2Saturated)
   XSPerfAccumulate("pairOfferedFromTable0", perf_offered && s1_provider.bits === 0.U)
-  XSPerfAccumulate("pairOfferedConfBelowThreshold", perf_offered && s1_providerConf < s1_confThreshold)
+  XSPerfAccumulate("pairOfferedNotConfident", perf_offered && !s1_confident)
   XSPerfAccumulate(
     "pairOfferedAllThree",
-    perf_offered && s1_p2Saturated && s1_provider.bits =/= 0.U && s1_providerConf >= s1_confThreshold
+    perf_offered && s1_p2Saturated && s1_provider.bits =/= 0.U && s1_confident
   )
   XSPerfHistogram("pairConfAtOffer", s1_providerConf, perf_offered, 0, PairConfMax + 1)
   XSPerfHistogram("pairConfAtEmit", s1_providerConf, s1_fire && s1_p2Usable, 0, PairConfMax + 1)
   XSPerfAccumulate("pairConfPairingRaise", t1_write.valid && t1_conf.valid && t1_conf.bits)
   XSPerfAccumulate("pairConfPairingClear", t1_write.valid && t1_conf.valid && !t1_conf.bits)
-  XSPerfAccumulate("pairConfBackendKeep", io.pairOutcome.valid && outcome.correct)
-  XSPerfAccumulate("pairConfBackendClear", io.pairOutcome.valid && !outcome.correct)
+  XSPerfAccumulate("pairConfClearedBySquash", io.pairSquash.valid)
   XSPerfAccumulate("predP2SuppressedByAttribute", s1_fire && s1_p1Usable && s1_providerEntry.p2Valid && !s1_p2Usable)
   XSPerfAccumulate(
     "predP2WouldSuppressByCounter",

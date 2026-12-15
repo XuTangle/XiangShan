@@ -220,14 +220,10 @@ class Ftq(implicit p: Parameters) extends FtqModule
   io.toBpu.secondBlockAllowed := secondBlockAllowed
   private val bpuEnqueue = prediction.fire && !redirect.valid
 
-  // The first entry an s3 override takes back. A correction that only concerns a later block of the group leaves the
-  // earlier ones standing, so the override starts past them and their fetch is never flushed.
-  private val s3OverrideBase = io.fromBpu.s3FtqPtr + io.fromBpu.s3OverrideKeptBlocks
-
   private val predictionPtr = MuxCase(
     bpuPtr(0),
     Seq(
-      prediction.bits.s3Override -> s3OverrideBase,
+      prediction.bits.s3Override -> io.fromBpu.s3FtqPtr,
       prediction.bits.s2Override -> io.fromBpu.s2FtqPtr
     )
   )
@@ -236,7 +232,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   predictionPtrVec := predictionPtr
 
   when(prediction.bits.s3Override) {
-    bpuPtr := s3OverrideBase + prediction.bits.numBlocks
+    bpuPtr := io.fromBpu.s3FtqPtr + prediction.bits.numBlocks
   }.elsewhen(prediction.bits.s2Override) {
     bpuPtr := io.fromBpu.s2FtqPtr + prediction.bits.numBlocks
   }.elsewhen(bpuEnqueue) {
@@ -315,12 +311,6 @@ class Ftq(implicit p: Parameters) extends FtqModule
     }
     metaQueueResolve(s3BpuPtr)      := io.fromBpu.meta.bits.resolveMeta
     metaQueueResolveValid(s3BpuPtr) := true.B
-    // The group's later block carries its own, so its branches train rather than being dropped for want of a meta.
-    when(io.fromBpu.s3LaterResolveMeta.valid) {
-      val laterPtr = (io.fromBpu.s3FtqPtr + 1.U).value
-      metaQueueResolve(laterPtr)      := io.fromBpu.s3LaterResolveMeta.bits
-      metaQueueResolveValid(laterPtr) := true.B
-    }
   }
 
   // The group sitting in s3 always leaves s3 in the next cycle, whether or not it overrides, and an override writes
@@ -448,7 +438,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   private val flushFromBpu = Wire(new BpuFlushInfo)
   for (stage <- 2 to 3) {
     val redirect = if (stage == 2) prediction.bits.s2Override else prediction.bits.s3Override
-    val ftqIdx   = if (stage == 2) io.fromBpu.s2FtqPtr else s3OverrideBase
+    val ftqIdx   = if (stage == 2) io.fromBpu.s2FtqPtr else io.fromBpu.s3FtqPtr
 
     flushFromBpu.stage(stage).valid := redirect
     flushFromBpu.stage(stage).bits  := ftqIdx
@@ -561,14 +551,8 @@ class Ftq(implicit p: Parameters) extends FtqModule
     trainCache.valid := false.B
   }
 
-  // A later block waits for the train port like any other: every block trains the predictors.
   io.toBpu.train.valid := trainCache.valid && !flushTrainCache
-  XSPerfAccumulate(
-    "trainLaterBlockWaited",
-    trainCache.valid && trainCache.bits.meta.isLaterBlock && !io.toBpu.train.ready
-  )
-  XSPerfAccumulate("trainLaterBlockAccepted", io.toBpu.train.fire && trainCache.bits.meta.isLaterBlock)
-  io.toBpu.train.bits := trainCache.bits
+  io.toBpu.train.bits  := trainCache.bits
 
   // default next state receives s3 prediction meta
   perfQueue := s3PerfQueue
@@ -906,8 +890,7 @@ class Ftq(implicit p: Parameters) extends FtqModule
   // A group's later blocks are enqueued without Bpu meta of their own, so their perf meta describes whichever block
   // last held the index. Attributing a mispredict from one would blame a prediction that was never made.
   private val perf_commitHasMispredict =
-    commit && commitPerfMeta.mispredict && metaQueueResolveValid(commitPtr(0).value) &&
-      !metaQueueResolve(commitPtr(0).value).isLaterBlock
+    commit && commitPerfMeta.mispredict && metaQueueResolveValid(commitPtr(0).value) && !commitIsLater
   private val perf_commitHasMispredictConditional =
     perf_commitHasMispredict && commitPerfMeta.mispredictBranchInfo.attribute.isConditional
   private val perf_commitHasEarlierNonCfiRedirect =

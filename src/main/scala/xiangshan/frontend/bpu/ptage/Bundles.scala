@@ -140,13 +140,11 @@ class PtagePairTag(implicit p: Parameters) extends PtageBundle {
   val setIdx:      UInt = UInt(SetIdxWidth.W)
   val conf:        UInt = UInt(PairConfWidth.W)
   val p2Saturated: Bool = Bool()
-  // what the second-block lookup at s3 said, recorded whether or not it was acted on
-  val verifierConfirmed: Bool = Bool()
 }
 
-class PtagePairOutcome(implicit p: Parameters) extends PtageBundle {
-  val tag:     PtagePairTag = new PtagePairTag
-  val correct: Bool         = Bool()
+/** A second block that was put out and then squashed: the pair it came from was wrong. */
+class PtagePairSquash(implicit p: Parameters) extends PtageBundle {
+  val tag: PtagePairTag = new PtagePairTag
 }
 
 /** A pending write to one table's bank, registered so the decision and the write land in different cycles. */
