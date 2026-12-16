@@ -122,7 +122,8 @@ class TLBFA(
   }
 
   val sfence = io.sfence
-  val sfence_valid = sfence.valid && !sfence.bits.hg && !sfence.bits.hv && (if (HasMptCheck) !(sfence.bits.mfence.get) else true.B)
+  val mfence_valid = sfence.valid && sfence.bits.mfence.getOrElse(false.B)
+  val sfence_valid = sfence.valid && !sfence.bits.hg && !sfence.bits.hv && !mfence_valid
   val sfence_vpn = sfence.bits.addr(VAddrBits - 1, offLen)
   val sfenceHit = entries.map(_.hit(sfence_vpn, sfence.bits.id, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.fenceVirt))
   val sfenceHit_noasid = entries.map(_.hit(sfence_vpn, sfence.bits.id, ignoreAsid = true, vmid = io.csr.hgatp.vmid, hasS2xlate = io.csr.priv.fenceVirt))
@@ -212,10 +213,11 @@ class TLBFA(
       v.zipWithIndex.map { case (a, i) => a := a && !(entries(i).s2xlate =/= noS2xlate && entries(i).vmid === sfence.bits.id) }
     }
   }
+  // MFENCE invalidates cached permissions across all translation contexts.
+  when (mfence_valid) {
+    v.foreach(_ := false.B)
+  }
   if (HasMptCheck) {
-    when(sfence.valid && sfence.bits.mfence.get) {
-      v.zipWithIndex.map { case (a, i) => a := false.B } // mfence reset all
-    }
     val modechange = DataChanged(io.csr.satp.mode).asBool || DataChanged(io.csr.vsatp.mode).asBool ||
       DataChanged(io.csr.hgatp.mode).asBool
     when(modechange) {

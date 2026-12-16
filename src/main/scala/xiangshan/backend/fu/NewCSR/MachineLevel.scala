@@ -23,32 +23,27 @@ import xiangshan.HasXSParameter
 
 trait MachineLevel { self: NewCSR =>
   // Machine level Custom Read/Write
-  val mbmc = if (HasBitmapCheck) Some(Module(new CSRModule("Mbmc", new MbmcBundle) {
-    val mbmcLock = reg.BME.asBool
-    reg.BME := Mux(wen && !mbmcLock, wdata.BME, reg.BME)
-    reg.CMODE := Mux(wen, wdata.CMODE, reg.CMODE)
-    reg.BMA := Mux(wen && !mbmcLock, wdata.BMA, reg.BMA)
-    reg.BCLEAR := Mux(reg.BCLEAR.asBool, 0.U, Mux(wen && wdata.BCLEAR.asBool, 1.U, 0.U))
-    reg.KEYIDEN := Mux(wen, wdata.KEYIDEN, reg.KEYIDEN)
-  })
-    .setAddr(Mbmc))  else  None
-
-  val mmpt = if (HasMptCheck) Some(Module(new CSRModule("Mmpt", new MmptBundle) {
-    val ppnMask = ZeroExt(Fill(PPNLengthMpt, 1.U(1.W)).take(PAddrBits - PageOffsetWidth), PPNLengthMpt)
-    when(wen) {
-      reg.SDID := wdata.SDID
+  val mmpt = if (HasBitmapCheck || HasMptCheck) Some(Module(new CSRModule("Mmpt", new MmptBundle) {
+    val offset = if (HasBitmapCheck) 6 else PageOffsetWidth
+    val ppnMask = ZeroExt(Fill(PPNLengthMpt, 1.U(1.W)).take(PAddrBits - offset), PPNLengthMpt)
+    when(wen && wdata.MODE.isLegal) {
       reg.PPN := wdata.PPN & ppnMask
-      reg.optOutInNode := wdata.optOutInNode
-      when(wdata.MODE.isLegal) {
-        reg.MODE := wdata.MODE
-      }.otherwise {
-        reg.MODE := reg.MODE
-      }
     }.otherwise {
       reg := reg
     }
   })
     .setAddr(Mmpt)) else None
+
+  protected def genMbmcFromMmpt(mmpt: MmptBundle): MbmcBundle = {
+    val mbmc = Wire(new MbmcBundle)
+    val enabled = mmpt.MODE.asUInt(3, 2).andR
+    mbmc.BME := enabled.asUInt
+    mbmc.GRANULARITY := mmpt.MODE.asUInt(1, 0)
+    mbmc.CMODE := (enabled && mmpt.SDID.asUInt.orR).asUInt
+    mbmc.KEYIDEN := (enabled && mmpt.KEYIDEN.asBool).asUInt
+    mbmc.BMA := ZeroExt(mmpt.PPN.asUInt, mbmc.BMA.getWidth)
+    mbmc
+  }
 
   val mstatus = Module(new MstatusModule(HasZicfilp))
     .setAddr(CSRs.mstatus)
@@ -553,7 +548,7 @@ trait MachineLevel { self: NewCSR =>
     mcyclecfg,
     minstretcfg,
     mcontext,
-  ) ++ mhpmevents ++ mhpmcounters ++ (if (HasBitmapCheck) Seq(mbmc.get) else if (HasMptCheck) Seq(mmpt.get) else Seq())
+  ) ++ mhpmevents ++ mhpmcounters ++ (if (HasBitmapCheck || HasMptCheck) Seq(mmpt.get) else Seq())
 
   val machineLevelCSRMap: SeqMap[Int, (CSRAddrWriteBundle[_], UInt)] = SeqMap.from(
     machineLevelCSRMods.map(csr => (csr.addr -> (csr.w -> csr.rdata))).iterator
@@ -566,20 +561,23 @@ trait MachineLevel { self: NewCSR =>
 }
 
 class MbmcBundle extends  CSRBundle {
-  val BMA     = BMAField(63, 6, null).withReset(BMAField.ResetBMA).withDescription("Bitmap access-policy encoding.")
+  val BMA     = BMAField(63, 6, null).withReset(BMAField.ResetBMA)
+    .withDescription("Bitmap base address in 64-byte units.")
   val KEYIDEN = RW(3).withReset(0.U).withDescription("Enable key-ID checking for bitmap accesses.")
   val BME     = RW(2).withReset(0.U).withDescription("Enable bitmap checking.")
-  val BCLEAR  = RW(1).withReset(0.U).withDescription("Request clearing of bitmap state.")
+  val GRANULARITY = RW(5, 4).withReset(0.U).withDescription("Low two bits of MMPT.MODE.")
   val CMODE   = RW(0).withReset(0.U).withDescription("Bitmap checking mode selector.")
 }
 
-class MmptBundle extends CSRBundle { //HasMptCheck
-  val MODE = MmptMode(63, 60, null).withReset(MmptMode.Bare) //wNoFilter
-  // WARL in privileged spec.
-  // RW, since we support max width of VMID
-  val optOutInNode = RW(59).withReset(0.U).withDescription("Skip non-leaf node check")
+class MmptBundle(implicit val p: Parameters) extends CSRBundle with HasXSParameter {
+  val MODE = if (HasBitmapCheck) BitmapMode(63, 60, null).withReset(BitmapMode.Bare)
+             else MmptMode(63, 60, null).withReset(MmptMode.Bare)
+  val optOutInNode = (if (HasMptCheck) RW(59) else RO(59)).withReset(0.U).withDescription("Skip non-leaf node check")
+  val KEYIDEN = (if (HasBitmapCheck) RW(58) else RO(58)).withReset(0.U)
+    .withDescription("Enable key-ID checking for bitmap accesses.")
   val SDID = RW(52 - 1 + SDIDLEN, 52).withReset(0.U).withDescription("ID for security domain")
-  val PPN = RW(PPNLengthMpt-1, 0).withReset(0.U).withDescription("Mpt level3 talble adress.")
+  val PPN = RW(PPNLengthMpt-1, 0).withReset(0.U)
+    .withDescription(if (HasBitmapCheck) "Bitmap base address in 64-byte units." else "MPT root physical page number.")
 }
 
 class MstatusBundle(hasZicfilp: Boolean = false) extends CSRBundle {

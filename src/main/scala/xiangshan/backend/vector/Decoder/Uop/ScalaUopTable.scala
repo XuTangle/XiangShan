@@ -803,11 +803,11 @@ object ScalaUopTable {
     )
   }
 
-  val tableSmmtt = {
+  def tableSmmtt(bitmap: Boolean) = {
     import xiangshan.backend.decode.isa.Instructions.SMMTTType
 
     SMMTTType.mapUopcode(
-      _.MFENCE -> mfence,
+      _.MFENCE -> (if (bitmap) mfence.S1xS2xRemove else mfence),
     )
   }
 
